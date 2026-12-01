@@ -4261,6 +4261,17 @@ ConstraintSystem::matchDeepEqualityTypes(Type type1, Type type2,
   return matchDeepTypeArguments(*this, subflags, args1, args2, locator);
 }
 
+/// Whether \p type is an existential or a protocol composition with an
+/// explicit '_AnyReference' member. The existential layout doesn't record this
+/// constraint, so look at the composition directly.
+static bool hasExplicitAnyReference(Type type) {
+  if (auto *existential = type->getAs<ExistentialType>())
+    type = existential->getConstraintType();
+  if (auto *composition = type->getAs<ProtocolCompositionType>())
+    return composition->hasExplicitAnyReference();
+  return false;
+}
+
 ConstraintSystem::SolutionKind
 ConstraintSystem::matchExistentialTypes(Type type1, Type type2,
                                         ConstraintKind kind,
@@ -4400,6 +4411,32 @@ ConstraintSystem::matchExistentialTypes(Type type1, Type type2,
 
       // Keep going.
     }
+  }
+
+  // A '_AnyReference' requirement is only satisfied by class types, foreign
+  // reference types, and type parameters constrained to either.
+  if ((kind == ConstraintKind::ConformsTo ||
+       kind == ConstraintKind::NonisolatedConformsTo) &&
+      hasExplicitAnyReference(type2) &&
+      !type1->satisfiesObjectReferenceConstraint()) {
+    if (shouldAttemptFixes()) {
+      if (auto last = locator.last()) {
+        if (last->is<LocatorPathElt::AnyRequirement>()) {
+          // In diagnostic mode, a hole satisfies the requirement; the
+          // failure that produced the hole is more interesting.
+          if (type1->is<HoleType>())
+            return SolutionKind::Solved;
+
+          auto *fix = fixRequirementFailure(*this, type1, type2, locator);
+          if (fix && !recordFix(fix)) {
+            recordFixedRequirement(getConstraintLocator(locator), type2);
+            return SolutionKind::Solved;
+          }
+        }
+      }
+    }
+
+    return SolutionKind::Error;
   }
 
   if (layout.explicitSuperclass) {
@@ -16742,6 +16779,22 @@ ConstraintSystem::addKeyPathConstraint(
   }
 }
 
+/// The constraint that a '_AnyReference' layout requirement is checked against.
+///
+/// Unlike 'AnyObject', '_AnyReference' can be combined with inverses such as
+/// '~Copyable'. The plain '_AnyReference' composition implicitly requires every
+/// invertible protocol, so a '~Copyable' type parameter wouldn't satisfy it.
+/// Suppress them here; when they apply, the generic signature states them as
+/// separate requirements.
+static Type getAnyReferenceRequirementConstraint(ASTContext &ctx) {
+  auto *anyReference =
+      ctx.getAnyReferenceConstraint()->castTo<ProtocolCompositionType>();
+  return ProtocolCompositionType::get(
+      ctx, anyReference->getMembers(), InvertibleProtocolSet::allKnown(),
+      anyReference->hasExplicitAnyObject(),
+      anyReference->hasExplicitAnyReference());
+}
+
 void ConstraintSystem::addConstraint(Requirement req,
                                      ConstraintLocatorBuilder locator,
                                      bool isFavored,
@@ -16806,9 +16859,10 @@ void ConstraintSystem::addConstraint(Requirement req,
   }
 
   if (conformsToAnyObject || conformsToAnyReference) {
-    auto secondType = conformsToAnyObject
-                          ? getASTContext().getAnyObjectConstraint()
-                          : getASTContext().getAnyReferenceConstraint();
+    auto secondType =
+        conformsToAnyObject
+            ? Type(getASTContext().getAnyObjectConstraint())
+            : getAnyReferenceRequirementConstraint(getASTContext());
     addConstraint(ConstraintKind::ConformsTo, firstType, secondType, locator,
                   /*isFavored=*/false, preparedOverload);
   }

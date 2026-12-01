@@ -298,3 +298,38 @@ public func === (lhs: AnyObject?, rhs: AnyObject?) -> Bool {
 public func !== (lhs: AnyObject?, rhs: AnyObject?) -> Bool {
   return !(lhs === rhs)
 }
+
+/// Implements the triple-equals identical-to operator for objects conforming to _AnyReference,
+/// but not AnyObject, such as C++ foreign reference types.
+///
+/// Like the `AnyObject?` overload, this operator tests whether two instances
+/// have the same identity, not the same value. Two `nil` references are
+/// identical.
+///
+/// - Parameters:
+///   - lhs: A reference to compare.
+///   - rhs: Another reference to compare.
+@export(implementation)
+@_disfavoredOverload
+public func === <Object: _AnyReference & ~Copyable>(
+  lhs: borrowing Object?, rhs: borrowing Object?
+) -> Bool {
+  guard lhs != nil, rhs != nil else {
+    return lhs == nil && rhs == nil
+  }
+  return ObjectIdentifier(lhs!) == ObjectIdentifier(rhs!)
+}
+
+/// Returns a Boolean value indicating whether two references point to
+/// different class instances or foreign reference type instances.
+///
+/// - Parameters:
+///   - lhs: A reference to compare.
+///   - rhs: Another reference to compare.
+@export(implementation)
+@_disfavoredOverload
+public func !== <Object: _AnyReference & ~Copyable>(
+  lhs: borrowing Object?, rhs: borrowing Object?
+) -> Bool {
+  return !(lhs === rhs)
+}
