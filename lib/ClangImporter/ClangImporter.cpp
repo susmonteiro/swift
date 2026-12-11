@@ -10819,6 +10819,17 @@ void ClangImporter::Implementation::validateSwiftAttributes(
       }
     }
   }
+
+  // '@_nonSendable(_assumed)' is meant to be overridden by '@Sendable', so it
+  // does not conflict with it.
+  auto *record = dyn_cast<clang::RecordDecl>(decl);
+  if (record &&
+      SwiftContext.LangOpts.hasFeature(Feature::StrictInteropConcurrency) &&
+      (hasSendabilityAttr(record, {"@Sendable"}) ||
+       conformsToSendable(record)) &&
+      hasSendabilityAttr(record, {"@_nonSendable", "~Sendable"}))
+    diagnose(HeaderLoc{decl->getLocation()},
+             diag::conflicting_sendability_attrs, record);
 }
 
 NominalType *swift::stripInlineNamespaces(NominalType *outer,

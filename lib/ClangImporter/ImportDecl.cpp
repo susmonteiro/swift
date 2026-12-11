@@ -3727,6 +3727,26 @@ namespace {
         return nullptr;
       }
 
+      // Under StrictInteropConcurrency, a C++ struct whose bases or fields are
+      // not Sendable suppresses Sendable, like a non-copyable record
+      // suppresses Copyable above. Types whose swift_attrs spell out their
+      // sendability are left to those.
+      auto &ctx = Impl.SwiftContext;
+      auto *sendableProto = ctx.getProtocol(KnownProtocolKind::Sendable);
+      if (sendableProto && isa<StructDecl>(result) &&
+          ctx.LangOpts.EnableCXXInterop &&
+          ctx.LangOpts.hasFeature(Feature::StrictInteropConcurrency) &&
+          !importer::getExplicitSendability(decl) &&
+          evaluateOrDefault(ctx.evaluator, ClangTypeSendability({declTy}),
+                            CxxSendability::Unknown) ==
+              CxxSendability::NonSendable) {
+        // Added directly rather than with addSynthesizedProtocolAttrs, which
+        // drops synthesized protocols on ~Copyable and ~Escapable types.
+        result->addAttribute(new (ctx) SynthesizedProtocolAttr(
+            sendableProto, &Impl, /*isUnchecked=*/false,
+            /*isSuppressed=*/true));
+      }
+
       result->setMemberLoader(&Impl, 0);
 
       if (!Impl.UnusableForeignTypes.count(result) &&

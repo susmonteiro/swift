@@ -2157,3 +2157,202 @@ ConstructorDecl *
 ClangImporter::getRefCountedPtrBridgingCtor(NominalTypeDecl *smartPtr) {
   return Impl.validateRefCountedPtr(smartPtr).getToSmartPtr();
 }
+
+//===----------------------------------------------------------------------===//
+// Concurrency in C++ Interop
+//===----------------------------------------------------------------------===//
+
+/// Combine the sendability of two parts of a value: one non-Sendable part
+/// makes the whole non-Sendable, and one part whose sendability only Swift
+/// knows leaves the whole for Swift to decide.
+static CxxSendability joinSendability(CxxSendability lhs, CxxSendability rhs) {
+  if (lhs == CxxSendability::NonSendable || rhs == CxxSendability::NonSendable)
+    return CxxSendability::NonSendable;
+  if (lhs == CxxSendability::Unknown || rhs == CxxSendability::Unknown)
+    return CxxSendability::Unknown;
+  return CxxSendability::Sendable;
+}
+
+/// Whether \p name is a typedef that the importer maps to a Swift type of its
+/// choosing (see MappedTypes.def), e.g. \c va_list to \c CVaListPointer.
+static bool isMappedTypedefName(StringRef name) {
+#define MAP_TYPE(C_TYPE_NAME, C_TYPE_KIND, C_TYPE_BITWIDTH, SWIFT_MODULE_NAME, \
+                 SWIFT_TYPE_NAME, CAN_BE_MISSING, C_NAME_MAPPING)              \
+  if (name == C_TYPE_NAME)                                                     \
+    return true;
+#include "MappedTypes.def"
+  return false;
+}
+
+/// The sendability of a value of Clang type \p type, see
+/// \c ClangTypeSendability.
+static CxxSendability getClangTypeSendability(Evaluator &evaluator,
+                                              clang::QualType type) {
+  // A typedef can change how a type is imported (swift_newtype, a swift_attr
+  // such as @Sendable, a CoreFoundation class, or a type mapped to a specific
+  // Swift type), so leave those to Swift.
+  for (auto *typedefTy = type->getAs<clang::TypedefType>(); typedefTy;
+       typedefTy = typedefTy->getDecl()
+                       ->getUnderlyingType()
+                       ->getAs<clang::TypedefType>()) {
+    auto *typedefDecl = typedefTy->getDecl();
+    if (typedefDecl->hasAttr<clang::SwiftNewTypeAttr>() ||
+        typedefDecl->hasAttr<clang::SwiftAttrAttr>() ||
+        importer::isCFTypeDecl(typedefDecl))
+      return CxxSendability::Unknown;
+    if (isMappedTypedefName(typedefDecl->getName()) &&
+        !typedefDecl->getUnderlyingType()->isArithmeticType())
+      return CxxSendability::Unknown;
+  }
+
+  const clang::Type *ty = type.getCanonicalType().getTypePtr();
+  if (ty->isDependentType())
+    return CxxSendability::Unknown;
+
+  // Arrays, atomics and complex numbers have the sendability of their
+  // elements. Look through the sugared type, so that a typedef of the element
+  // type is still seen.
+  if (auto *arrayTy = type->getAsArrayTypeUnsafe())
+    return getClangTypeSendability(evaluator, arrayTy->getElementType());
+  if (auto *atomicTy = type->getAs<clang::AtomicType>())
+    return getClangTypeSendability(evaluator, atomicTy->getValueType());
+  if (auto *complexTy = type->getAs<clang::ComplexType>())
+    return getClangTypeSendability(evaluator, complexTy->getElementType());
+
+  // Objective-C's 'id', 'Class' and 'SEL' are not builtins once canonical:
+  // they are Objective-C object pointers and a pointer, handled below and by
+  // the typedef check above.
+  if (isa<clang::BuiltinType, clang::EnumType, clang::VectorType,
+          clang::MatrixType, clang::BitIntType, clang::MemberPointerType>(ty))
+    return CxxSendability::Sendable;
+
+  // Objective-C objects and blocks can be Sendable depending on how they are
+  // annotated and imported.
+  if (isa<clang::ObjCObjectPointerType, clang::ObjCObjectType,
+          clang::BlockPointerType>(ty))
+    return CxxSendability::Unknown;
+
+  if (isa<clang::PointerType, clang::ReferenceType>(ty)) {
+    auto pointeeTy = ty->getPointeeType();
+    // A function pointer refers to code, not to mutable state.
+    if (pointeeTy->isFunctionType())
+      return CxxSendability::Sendable;
+    // Pointers to reference types and to bridged CoreFoundation types are
+    // imported as Swift classes, which can be Sendable.
+    if (auto *pointee = pointeeTy->getAsRecordDecl())
+      if (importer::isForeignReferenceRecord(pointee, evaluator) ||
+          pointee->hasAttr<clang::ObjCBridgeAttr>() ||
+          pointee->hasAttr<clang::ObjCBridgeMutableAttr>())
+        return CxxSendability::Unknown;
+    // Any other pointer or reference might point to state shared with
+    // another thread.
+    return CxxSendability::NonSendable;
+  }
+
+  if (auto *recordTy = dyn_cast<clang::RecordType>(ty)) {
+    // Only ask the request once there is a definition. It is cached per type,
+    // so asking about a class template specialization that has not been
+    // instantiated yet would cache Unknown for good.
+    if (!recordTy->getDecl()->getDefinition())
+      return CxxSendability::Unknown;
+    return evaluateOrDefault(evaluator, ClangTypeSendability({ty}),
+                             CxxSendability::Unknown);
+  }
+
+  return CxxSendability::Unknown;
+}
+
+/// Whether any declaration of \p record carries one of the given swift_attrs,
+/// counting the typedef that names an anonymous record, whose attributes Swift
+/// imports as the record's.
+static bool hasSendabilityAttr(const clang::RecordDecl *record,
+                               ArrayRef<StringRef> attrs) {
+  if (importer::hasSwiftAttributeOnAnyRedecl(record, attrs))
+    return true;
+  auto *anonTypedef = record->getTypedefNameForAnonDecl();
+  return anonTypedef && importer::hasSwiftAttribute(anonTypedef, attrs);
+}
+
+/// Whether \p record, or one of its public bases, conforms to Sendable with
+/// \c SWIFT_CONFORMS_TO_PROTOCOL(Swift.Sendable).
+static bool conformsToSendable(const clang::RecordDecl *record) {
+  if (hasSendabilityAttr(record, {"conforms_to:Swift.Sendable"}))
+    return true;
+  auto *cxxRecord = dyn_cast<clang::CXXRecordDecl>(record);
+  if (!cxxRecord || !cxxRecord->isCompleteDefinition())
+    return false;
+  return llvm::any_of(
+      cxxRecord->bases(), [](const clang::CXXBaseSpecifier &base) {
+        if (base.getAccessSpecifier() != clang::AS_public)
+          return false;
+        auto *baseDecl = base.getType()->getAsCXXRecordDecl();
+        return baseDecl && conformsToSendable(baseDecl->getDefinitionOrSelf());
+      });
+}
+
+std::optional<CxxSendability>
+importer::getExplicitSendability(const clang::RecordDecl *record) {
+  // The same order as Swift's: '~Sendable' suppresses the conformance, a global
+  // actor makes the type Sendable, and '@_nonSendable' beats '@Sendable', which
+  // beats '@_nonSendable(_assumed)'.
+  if (hasSendabilityAttr(record, {"~Sendable"}))
+    return CxxSendability::NonSendable;
+  if (hasSendabilityAttr(record, {"@MainActor", "@UIActor"}))
+    return CxxSendability::Sendable;
+  if (hasSendabilityAttr(record, {"@_nonSendable"}))
+    return CxxSendability::NonSendable;
+  if (hasSendabilityAttr(record, {"@Sendable"}) || conformsToSendable(record))
+    return CxxSendability::Sendable;
+  if (hasSendabilityAttr(record, {"@_nonSendable(_assumed)"}))
+    return CxxSendability::NonSendable;
+  return std::nullopt;
+}
+
+CxxSendability
+ClangTypeSendability::evaluate(Evaluator &evaluator,
+                               CxxSendabilityDescriptor desc) const {
+  auto *record = desc.type->getAsRecordDecl();
+  if (!record)
+    return getClangTypeSendability(evaluator, clang::QualType(desc.type, 0));
+  record = record->getDefinition();
+  if (!record)
+    return CxxSendability::Unknown;
+
+  // Explicit annotations take precedence over the structure of the record.
+  if (auto explicitSendability = importer::getExplicitSendability(record))
+    return *explicitSendability;
+  // Reference types are imported as Swift classes, which Swift checks.
+  if (importer::isForeignReferenceRecord(record, evaluator))
+    return CxxSendability::Unknown;
+
+  // Like Swift's implicit Sendable inference for structs: the record is
+  // Sendable if all of its bases and fields are.
+  auto result = CxxSendability::Sendable;
+  if (auto *cxxRecord = dyn_cast<clang::CXXRecordDecl>(record))
+    for (auto base : cxxRecord->bases())
+      result = joinSendability(
+          result, getClangTypeSendability(evaluator, base.getType()));
+
+  for (auto *field : record->fields()) {
+    // Unnamed bitfields are padding.
+    if (field->isUnnamedBitField())
+      continue;
+    // Like Swift, skip fields that opt out with 'nonisolated(unsafe)'.
+    if (importer::hasSwiftAttribute(field, {"nonisolated(unsafe)"}))
+      continue;
+    result = joinSendability(
+        result, getClangTypeSendability(evaluator, field->getType()));
+  }
+  return result;
+}
+
+void swift::simple_display(llvm::raw_ostream &out,
+                           CxxSendabilityDescriptor desc) {
+  out << "Computing sendability for type '";
+  out << clang::QualType(desc.type, 0).getAsString();
+  out << "'";
+}
+
+SourceLoc swift::extractNearestSourceLoc(CxxSendabilityDescriptor) {
+  return SourceLoc();
+}

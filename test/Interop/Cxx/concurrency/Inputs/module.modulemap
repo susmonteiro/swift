@@ -1,0 +1,4 @@
+module Sendable {
+  header "sendable.h"
+  requires cplusplus
+}

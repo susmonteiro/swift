@@ -17,8 +17,21 @@
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/SourceFile.h"
 #include "swift/Basic/LangOptions.h"
+#include "clang/AST/DeclCXX.h"
 
 using namespace swift;
+
+/// Whether \p nominal was imported from a C++ record under
+/// StrictInteropConcurrency in the Swift 6 language mode, in which case it is
+/// not treated as predating concurrency and its Sendable diagnostics are not
+/// downgraded. Earlier language modes keep the preconcurrency behavior.
+static bool isStrictlyCheckedCxxType(NominalTypeDecl *nominal) {
+  auto &ctx = nominal->getASTContext();
+  return ctx.LangOpts.EnableCXXInterop &&
+         ctx.LangOpts.hasFeature(Feature::StrictInteropConcurrency) &&
+         ctx.isLanguageModeAtLeast(LanguageMode::v6) &&
+         isa_and_nonnull<clang::CXXRecordDecl>(nominal->getClangDecl());
+}
 
 ModuleDecl *swift::moduleImportForPreconcurrency(
     NominalTypeDecl *nominal, const DeclContext *fromDC) {
@@ -47,7 +60,8 @@ swift::getConcurrencyDiagnosticBehaviorLimit(NominalTypeDecl *nominal,
   // DISCUSSION: Check this before the conformance lookup below, which has side
   // effects for lazy attributes like @_nonSendable. When that has been cleaned
   // up this paranoia is no longer warranted...
-  if (!importedModule && !nominal->preconcurrency())
+  if (!importedModule &&
+      (!nominal->preconcurrency() || isStrictlyCheckedCxxType(nominal)))
     return std::nullopt;
 
   // An explicitly non-Sendable type downgrades to a warning, whether it's a
@@ -65,9 +79,12 @@ swift::getConcurrencyDiagnosticBehaviorLimit(NominalTypeDecl *nominal,
                : DiagnosticBehavior::Ignore;
 
   // An implicitly non-Sendable type behind a @preconcurrency import is
-  // suppressed until the imported module enables Swift 6.
-  return importedModule->isConcurrencyChecked() ? DiagnosticBehavior::Warning
-                                                : DiagnosticBehavior::Ignore;
+  // suppressed until the imported module enables Swift 6. C++ types checked
+  // under StrictInteropConcurrency behave as if their module had.
+  return importedModule->isConcurrencyChecked() ||
+                 isStrictlyCheckedCxxType(nominal)
+             ? DiagnosticBehavior::Warning
+             : DiagnosticBehavior::Ignore;
 }
 
 /// Determine whether the given nominal type has an explicit Sendable
@@ -79,7 +96,10 @@ bool swift::hasExplicitSendableConformance(NominalTypeDecl *nominal,
 
   // In a concurrency-checked module, a missing conformance is equivalent to
   // an explicitly unavailable one. If we want to apply this rule, do so now.
-  if (applyModuleDefault && nominalModule->isConcurrencyChecked())
+  // C++ types checked under StrictInteropConcurrency behave as if their
+  // module were concurrency-checked.
+  if (applyModuleDefault && (nominalModule->isConcurrencyChecked() ||
+                             isStrictlyCheckedCxxType(nominal)))
     return true;
 
   // Look for any conformance to `Sendable`.

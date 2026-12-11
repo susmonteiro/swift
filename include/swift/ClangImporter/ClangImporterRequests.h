@@ -606,6 +606,14 @@ struct CxxSendabilityDescriptor final {
   }
 };
 
+/// Computes the \c CxxSendability of a Clang type. Like Swift's implicit
+/// Sendable inference for structs, a record is \c Sendable if all of its bases
+/// and fields are, and \c NonSendable if any of them is not. Explicit
+/// sendability annotations take precedence. Types whose sendability depends on
+/// how Swift imports them (e.g. Objective-C objects or pointers to foreign
+/// reference types) are \c Unknown.
+///
+/// This only looks at Clang declarations; it never imports them into Swift.
 class ClangTypeSendability
     : public SimpleRequest<ClangTypeSendability,
                            CxxSendability(CxxSendabilityDescriptor),

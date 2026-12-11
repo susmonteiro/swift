@@ -597,5 +597,9 @@ ERROR(repeating_swift_attrs, none, "multiple %0 annotations found on %1",
 
 NOTE(annotation_here, none, "%0 annotation found here", (StringRef))
 
+GROUPED_WARNING(conflicting_sendability_attrs, ClangDeclarationImport, none,
+                "%0 is annotated as both Sendable and non-Sendable",
+                (const clang::NamedDecl *))
+
 #define UNDEFINE_DIAGNOSTIC_MACROS
 #include "DefineDiagnosticMacros.h"

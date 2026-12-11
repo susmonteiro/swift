@@ -2830,6 +2830,11 @@ bool hasNonEscapableAttr(const clang::RecordDecl *decl);
 bool hasNonCopyableAttr(const clang::RecordDecl *decl);
 bool hasEscapableAttr(const clang::RecordDecl *decl);
 
+/// The sendability that the swift_attrs on the definition \p record spell
+/// out, or \c std::nullopt if its sendability is left to inference.
+std::optional<CxxSendability>
+getExplicitSendability(const clang::RecordDecl *record);
+
 /// Whether the C++ escapability of \p type is known to be non-Escapable. An
 /// unknown escapability does not count.
 bool isNonEscapable(Evaluator &evaluator, const clang::Type *type,
