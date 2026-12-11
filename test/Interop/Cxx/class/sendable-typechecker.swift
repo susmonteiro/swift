@@ -1,4 +1,4 @@
-// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -I %S/Inputs -swift-version 6 -cxx-interoperability-mode=upcoming-swift
+// RUN: %target-typecheck-verify-swift -verify-ignore-unrelated -I %S/Inputs -swift-version 6 -cxx-interoperability-mode=default -target %target-swift-5.8-abi-triple
 
 import Sendable // expected-warning {{add '@preconcurrency' to treat 'Sendable'-related errors from module 'Sendable' as warnings}}
 
@@ -10,9 +10,17 @@ takesSendable(HasPrivatePointerField.self) // expected-warning {{type 'HasPrivat
 takesSendable(HasProtectedPointerField.self) // expected-warning {{type 'HasProtectedPointerField' does not conform to the 'Sendable' protocol}}
 takesSendable(HasPublicPointerField.self) // expected-warning {{type 'HasPublicPointerField' does not conform to the 'Sendable' protocol}}
 
+takesSendable(HasPrivateIntField.self)
+takesSendable(HasProtectedIntField.self)
+takesSendable(HasPublicIntField.self)
+
 takesSendable(HasPrivateNonSendableField.self) // expected-warning {{type 'HasPrivateNonSendableField' does not conform to the 'Sendable' protocol}}
 takesSendable(HasProtectedNonSendableField.self) // expected-warning {{type 'HasProtectedNonSendableField' does not conform to the 'Sendable' protocol}}
 takesSendable(HasPublicNonSendableField.self) // expected-warning {{type 'HasPublicNonSendableField' does not conform to the 'Sendable' protocol}}
+
+takesSendable(HasPrivateSendableField.self)
+takesSendable(HasProtectedSendableField.self)
+takesSendable(HasPublicSendableField.self)
 
 takesSendable(DerivedFromHasPublicPointerField.self) // expected-warning {{type 'DerivedFromHasPublicPointerField' does not conform to the 'Sendable' protocol}}
 takesSendable(DerivedFromHasPublicNonSendableField.self) // expected-warning {{type 'DerivedFromHasPublicNonSendableField' does not conform to the 'Sendable' protocol}}
@@ -25,6 +33,17 @@ takesSendable(DerivedPrivatelyFromHasPrivatePointerField.self) // expected-warni
 takesSendable(DerivedProtectedFromHasPublicPointerField.self) // expected-warning {{type 'DerivedProtectedFromHasPublicPointerField' does not conform to the 'Sendable' protocol}}
 takesSendable(DerivedProtectedFromHasPublicNonSendableField.self) // expected-warning {{type 'DerivedProtectedFromHasPublicNonSendableField' does not conform to the 'Sendable' protocol}}
 takesSendable(DerivedProtectedFromHasPrivatePointerField.self) // expected-warning {{type 'DerivedProtectedFromHasPrivatePointerField' does not conform to the 'Sendable' protocol}}
+
+takesSendable(DerivedFromHasPublicSendableField.self)
+takesSendable(DerivedFromHasProtectedSendableField.self)
+takesSendable(DerivedFromHasPrivateSendableField.self)
+
+takesSendable(BoxInt.self)
+takesSendable(BoxPtr.self) // expected-warning {{type 'BoxPtr' (aka 'Box<UnsafeMutablePointer<CInt>>') does not conform to the 'Sendable' protocol}}
+
+// MARK: ForeignReferenceTypes
+takesSendable(ImmortalRef.self) // expected-warning {{type 'ImmortalRef' does not conform to the 'Sendable' protocol}}
+takesSendable(SharedRef.self) // expected-warning {{type 'SharedRef' does not conform to the 'Sendable' protocol}}
 
 func checkSendableRef(k: borrowing SendableKlass) {
   takesSendable(SendableKlass.self) // Ok
